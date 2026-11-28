@@ -15,6 +15,9 @@
 namespace qlinq {
   template <typename T>
   class Query {
+      template <typename Selector>
+      using Projection = decltype(std::declval<Selector&>()(std::declval<const T&>()));
+
     public:
       using value_type = T;
 
@@ -106,8 +109,8 @@ namespace qlinq {
 
       // select: project items.
       template <typename Func>
-      auto select(Func func) const -> Query<typename std::decay<decltype(func(std::declval<T>()))>::type> {
-        using ResultType = typename std::decay<decltype(func(std::declval<T>()))>::type;
+      auto select(Func func) const -> Query<std::decay_t<Projection<Func>>> {
+        using ResultType = std::decay_t<Projection<Func>>;
 
         QList<ResultType> result;
         result.reserve(_data.size());
@@ -119,9 +122,9 @@ namespace qlinq {
 
       // selectMany: project each item to a sequence and flatten.
       template <typename Func>
-      auto selectMany(Func func) const -> Query<typename std::decay<decltype(*func(std::declval<T>()).begin())>::type> {
-        using InnerList = decltype(func(std::declval<T>()));
-        using InnerType = typename std::decay<decltype(*std::declval<InnerList>().begin())>::type;
+      auto selectMany(Func func) const -> Query<std::decay_t<decltype(*std::declval<Projection<Func>&>().begin())>> {
+        using InnerList = Projection<Func>;
+        using InnerType = std::decay_t<decltype(*std::declval<InnerList&>().begin())>;
 
         QList<InnerType> result;
 
@@ -234,9 +237,8 @@ namespace qlinq {
 
       // min(selector): return the minimum selector value (not the element).
       template <typename KeySelector>
-      auto min(KeySelector keySelector) const
-        -> std::optional<typename std::decay<decltype(keySelector(std::declval<T>()))>::type> {
-        using R = typename std::decay<decltype(keySelector(std::declval<T>()))>::type;
+      auto min(KeySelector keySelector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
+        using R = std::decay_t<Projection<KeySelector>>;
 
         if (_data.isEmpty()) {
           return std::nullopt;
@@ -295,9 +297,8 @@ namespace qlinq {
 
       // max(selector): return the maximum selector value (not the element).
       template <typename KeySelector>
-      auto max(KeySelector keySelector) const
-        -> std::optional<typename std::decay<decltype(keySelector(std::declval<T>()))>::type> {
-        using R = typename std::decay<decltype(keySelector(std::declval<T>()))>::type;
+      auto max(KeySelector keySelector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
+        using R = std::decay_t<Projection<KeySelector>>;
 
         if (_data.isEmpty()) {
           return std::nullopt;
@@ -358,7 +359,7 @@ namespace qlinq {
 
       template <typename KeySelector>
       auto groupBy(KeySelector keySelector) const {
-        using Key = decltype(keySelector(std::declval<T>()));
+        using Key = std::decay_t<Projection<KeySelector>>;
         QHash<Key, QList<T>> groups;
 
         for (const auto& item : _data) {
@@ -388,8 +389,9 @@ namespace qlinq {
         result.reserve(_data.size());
 
         for (const auto& item : _data) {
-          if (seen.count(item) <= 0) {
-            seen.insert(item);
+          const auto position = seen.lower_bound(item);
+          if (position == seen.end() || seen.key_comp()(item, *position)) {
+            seen.emplace_hint(position, item);
             result.append(item);
           }
         }
@@ -400,7 +402,7 @@ namespace qlinq {
       // distinctBy – remove duplicates based on a key selector.
       template <typename KeySelector>
       Query<T> distinctBy(KeySelector keySelector) const {
-        using Key = decltype(keySelector(std::declval<T>()));
+        using Key = std::decay_t<Projection<KeySelector>>;
         std::set<Key> seenKeys;
         QList<T> result;
 
@@ -408,8 +410,9 @@ namespace qlinq {
 
         for (const auto& item : _data) {
           Key key = keySelector(item);
-          if (seenKeys.count(key) <= 0) {
-            seenKeys.insert(key);
+          const auto position = seenKeys.lower_bound(key);
+          if (position == seenKeys.end() || seenKeys.key_comp()(key, *position)) {
+            seenKeys.emplace_hint(position, key);
             result.append(item);
           }
         }
@@ -425,8 +428,8 @@ namespace qlinq {
 
       // sum(selector) – sum values produced by selector.
       template <typename Selector>
-      auto sum(Selector selector) const -> typename std::decay<decltype(selector(std::declval<T>()))>::type {
-        using R = typename std::decay<decltype(selector(std::declval<T>()))>::type;
+      auto sum(Selector selector) const -> std::decay_t<Projection<Selector>> {
+        using R = std::decay_t<Projection<Selector>>;
         R total{};
         for (const auto& item : _data) {
           total += selector(item);

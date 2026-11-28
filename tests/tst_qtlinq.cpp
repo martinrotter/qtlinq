@@ -32,6 +32,8 @@ class TestQtLinq : public QObject {
     void basics_size_count_empty();
     void where_and_select();
     void selectMany_flatten();
+    void selector_types_follow_const_references();
+    void keyed_queries_own_reference_keys();
     void take_and_skip();
     void orderBy_and_orderByDescending();
     void any_and_all();
@@ -97,6 +99,57 @@ void TestQtLinq::selectMany_flatten() {
                 .toList();
 
   QCOMPARE(flat, QList<int>({1, 2, 3, 4, 5}));
+}
+
+void TestQtLinq::selector_types_follow_const_references() {
+  struct ScalarSelector {
+      double operator()(const int& value) const {
+        return value + 0.5;
+      }
+
+      int operator()(int&& value) const {
+        return value;
+      }
+  };
+  struct Range {
+      QList<double> values;
+
+      auto begin() & {
+        return values.begin();
+      }
+
+      auto end() & {
+        return values.end();
+      }
+  };
+  struct SequenceSelector {
+      Range operator()(const int& value) const {
+        return {{value + 0.5, value + 0.75}};
+      }
+
+      QList<int> operator()(int&& value) const {
+        return {value};
+      }
+  };
+
+  const auto query = from(QList<int>{1, 3});
+  QCOMPARE(query.select(ScalarSelector{}).toList(), QList<double>({1.5, 3.5}));
+  QCOMPARE(query.selectMany(SequenceSelector{}).toList(), QList<double>({1.5, 1.75, 3.5, 3.75}));
+  QCOMPARE(query.min(ScalarSelector{}).value(), 1.5);
+  QCOMPARE(query.max(ScalarSelector{}).value(), 3.5);
+  QCOMPARE(query.sum(ScalarSelector{}), 5.0);
+}
+
+void TestQtLinq::keyed_queries_own_reference_keys() {
+  const auto key = [](const Person& person) -> const QString& {
+    return person.name;
+  };
+  const QList<Person> people{{QStringLiteral("A"), 1}, {QStringLiteral("B"), 2}, {QStringLiteral("A"), 3}};
+  auto grouped = from(people).groupBy(key);
+  QCOMPARE(grouped.size(), 2);
+  QCOMPARE(grouped.value(QStringLiteral("A")), QList<Person>({people.at(0), people.at(2)}));
+  QCOMPARE(grouped.value(QStringLiteral("B")), QList<Person>({people.at(1)}));
+  QCOMPARE(from(people).distinctBy(key).toList(), QList<Person>({people.at(0), people.at(1)}));
 }
 
 void TestQtLinq::take_and_skip() {
