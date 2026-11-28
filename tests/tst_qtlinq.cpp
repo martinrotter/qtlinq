@@ -36,6 +36,7 @@ class TestQtLinq : public QObject {
     void keyed_queries_own_reference_keys();
     void take_and_skip();
     void orderBy_and_orderByDescending();
+    void ordering_preserves_input_order_for_tied_keys();
     void any_and_all();
     void min_max_basic();
     void min_max_selector();
@@ -178,6 +179,31 @@ void TestQtLinq::orderBy_and_orderByDescending() {
 
   QCOMPARE(asc, QList<int>({1, 2, 3, 4, 5}));
   QCOMPARE(desc, QList<int>({5, 4, 3, 2, 1}));
+}
+
+void TestQtLinq::ordering_preserves_input_order_for_tied_keys() {
+  constexpr int item_count = 128;
+  static constexpr int key_count = 5;
+  QList<int> ids;
+  for (int id = 0; id < item_count; ++id) {
+    ids.append(id);
+  }
+
+  QList<int> ascending;
+  QList<int> descending;
+  for (int key = 0; key < key_count; ++key) {
+    for (int id = key; id < item_count; id += key_count) {
+      ascending.append(id);
+    }
+    for (int id = key_count - key - 1; id < item_count; id += key_count) {
+      descending.append(id);
+    }
+  }
+
+  const auto query = from(ids);
+  const auto key = [](int id) { return id % key_count; };
+  QCOMPARE(query.orderBy(key).toList(), ascending);
+  QCOMPARE(query.orderByDescending(key).toList(), descending);
 }
 
 void TestQtLinq::any_and_all() {

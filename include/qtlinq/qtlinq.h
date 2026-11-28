@@ -178,7 +178,7 @@ namespace qlinq {
       template <typename KeySelector>
       Query<T> orderBy(KeySelector keySelector) const {
         QList<T> result = _data;
-        std::sort(result.begin(), result.end(), [&](const T& a, const T& b) {
+        std::stable_sort(result.begin(), result.end(), [&](const T& a, const T& b) {
           return keySelector(a) < keySelector(b);
         });
         return Query<T>(std::move(result));
@@ -188,7 +188,7 @@ namespace qlinq {
       template <typename KeySelector>
       Query<T> orderByDescending(KeySelector keySelector) const {
         QList<T> result = _data;
-        std::sort(result.begin(), result.end(), [&](const T& a, const T& b) {
+        std::stable_sort(result.begin(), result.end(), [&](const T& a, const T& b) {
           return keySelector(a) > keySelector(b);
         });
         return Query<T>(std::move(result));
