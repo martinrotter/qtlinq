@@ -4,8 +4,11 @@
 
 #include <QList>
 #include <QString>
+#include <QUuid>
 #include <QVector>
 #include <QtTest>
+
+#include <limits>
 
 using namespace qlinq;
 
@@ -31,19 +34,25 @@ class TestQtLinq : public QObject {
   private slots:
     void basics_size_count_empty();
     void where_and_select();
+    void whereTake_short_circuits();
     void selectMany_flatten();
+    void flatten_nested_lists();
     void selector_types_follow_const_references();
     void keyed_queries_own_reference_keys();
+    void groupBy_mixed_integer_keys();
     void take_and_skip();
     void orderBy_and_orderByDescending();
     void ordering_preserves_input_order_for_tied_keys();
     void any_and_all();
+    void any_direct_short_circuits();
     void min_max_basic();
     void min_max_selector();
     void minBy_maxBy();
     void count_value();
     void for_each_accumulate();
     void distinct_basic();
+    void distinct_keeps_first_values_outside_dense_range();
+    void distinctBy_keeps_first_uuid_key();
     void reverse_basic();
     void sum_selector();
     void first_basic();
@@ -90,6 +99,23 @@ void TestQtLinq::where_and_select() {
   QCOMPARE(list, QList<int>({20, 40, 60}));
 }
 
+void TestQtLinq::whereTake_short_circuits() {
+  const Person first{QStringLiteral("Ada"), 28};
+  const Person second{QStringLiteral("Lin"), 35};
+  const QList<Person> people{first, {QStringLiteral("Sam"), 16}, second, {QStringLiteral("Kim"), 48}};
+  QList<QString> visited;
+  const auto adult = [&](const Person& person) {
+    visited.append(person.name);
+    return person.age >= 18;
+  };
+  const auto query = from(people);
+
+  QVERIFY(query.whereTake(adult, 0).isEmpty());
+  QVERIFY(visited.isEmpty());
+  QCOMPARE(query.whereTake(adult, 2).toList(), QList<Person>({first, second}));
+  QCOMPARE(visited, QList<QString>({first.name, QStringLiteral("Sam"), second.name}));
+}
+
 void TestQtLinq::selectMany_flatten() {
   QList<QList<int>> nested{{1, 2}, {3}, {4, 5}};
 
@@ -100,6 +126,20 @@ void TestQtLinq::selectMany_flatten() {
                 .toList();
 
   QCOMPARE(flat, QList<int>({1, 2, 3, 4, 5}));
+}
+
+void TestQtLinq::flatten_nested_lists() {
+  const Person first{QStringLiteral("Ada"), 28};
+  const Person second{QStringLiteral("Lin"), 35};
+  QList<Person> people{first, second};
+  auto& previousSlot = people[0];
+  const QList<QList<Person>> nested{{}, people, {}, people};
+
+  const auto flattened = from(nested).flatten().toList();
+  previousSlot.name = QStringLiteral("Changed");
+
+  QCOMPARE(flattened, QList<Person>({first, second, first, second}));
+  QVERIFY(from(QList<QList<Person>>{{}, {}}).flatten().isEmpty());
 }
 
 void TestQtLinq::selector_types_follow_const_references() {
@@ -151,6 +191,24 @@ void TestQtLinq::keyed_queries_own_reference_keys() {
   QCOMPARE(grouped.value(QStringLiteral("A")), QList<Person>({people.at(0), people.at(2)}));
   QCOMPARE(grouped.value(QStringLiteral("B")), QList<Person>({people.at(1)}));
   QCOMPARE(from(people).distinctBy(key).toList(), QList<Person>({people.at(0), people.at(1)}));
+}
+
+void TestQtLinq::groupBy_mixed_integer_keys() {
+  const int keys[] = {31, -1, 0, 32};
+  QList<Person> people;
+  QHash<int, QList<Person>> expected;
+  for (int i = 0; i < 160; ++i) {
+    const Person person{QString::number(i), keys[i % 4]};
+    people.append(person);
+    expected[person.age].append(person);
+  }
+  int calls = 0;
+  const auto groups = from(people).groupBy([&](const Person& person) {
+    ++calls;
+    return person.age;
+  });
+  QCOMPARE(groups, expected);
+  QCOMPARE(calls, 160);
 }
 
 void TestQtLinq::take_and_skip() {
@@ -217,6 +275,20 @@ void TestQtLinq::any_and_all() {
   QVERIFY(!q.any([](int x) {
     return x % 2 == 1;
   }));
+}
+
+void TestQtLinq::any_direct_short_circuits() {
+  const QList<Person> people{{QStringLiteral("Ada"), 17}, {QStringLiteral("Lin"), 30}, {QStringLiteral("Sam"), 42}};
+  QList<QString> visited;
+  const auto adult = [&](const Person& person) {
+    visited.append(person.name);
+    return person.age >= 18;
+  };
+
+  QVERIFY(!qlinq::any(QList<Person>{}, adult));
+  QVERIFY(visited.isEmpty());
+  QVERIFY(qlinq::any(people, adult));
+  QCOMPARE(visited, QList<QString>({people.at(0).name, people.at(1).name}));
 }
 
 void TestQtLinq::min_max_basic() {
@@ -286,6 +358,44 @@ void TestQtLinq::distinct_basic() {
   auto d = from(xs).distinct().toList();
 
   QCOMPARE(d, QList<int>({1, 2, 3, 4, 5}));
+}
+
+void TestQtLinq::distinct_keeps_first_values_outside_dense_range() {
+  QList<int> values;
+  for (int i = -2048; i < -1920; ++i) {
+    values.append(i);
+  }
+  const auto minimum = (std::numeric_limits<int>::min)();
+  const auto maximum = (std::numeric_limits<int>::max)();
+  const auto expected = values + QList<int>{-3, 5, maximum, 7, minimum, -5};
+  values.append(QList<int>{-2001, -3, 5, -3, maximum, -3, 7, maximum, minimum, 7});
+  for (int i = 0; i < 512; ++i) {
+    values.append(-5);
+  }
+
+  QCOMPARE(from(values).distinct().toList(), expected);
+
+  QList<int> few_keys;
+  for (int i = 0; i < 512; ++i) {
+    few_keys.append(i < 128 ? -1 : i % 3);
+  }
+  few_keys.append(QList<int>{maximum, 2, maximum, 0, minimum});
+  QCOMPARE(from(few_keys).distinct().toList(), QList<int>({-1, 2, 0, 1, maximum, minimum}));
+}
+
+void TestQtLinq::distinctBy_keeps_first_uuid_key() {
+  const QUuid base(123, 123, 123, 0x80, 2, 3, 4, 5, 6, 7, 8);
+  auto different_variant = base;
+  different_variant.data4[0] = 0xc0;
+  auto different_last_byte = base;
+  different_last_byte.data4[7] = 9;
+  const QList<QUuid> keys{QUuid{}, base, different_last_byte, base, different_variant, QUuid{}};
+  const QList<Person> people{{QStringLiteral("Ada"), 0}, {QStringLiteral("Lin"), 1}, {QStringLiteral("Kim"), 2},
+                             {QStringLiteral("Sam"), 3}, {QStringLiteral("Jo"), 4}, {QStringLiteral("Alex"), 5}};
+  const auto selected = from(people).distinctBy([&](const Person& person) -> const QUuid& {
+    return keys.at(person.age);
+  }).toList();
+  QCOMPARE(selected, QList<Person>({people.at(0), people.at(1), people.at(2), people.at(4)}));
 }
 
 void TestQtLinq::reverse_basic() {

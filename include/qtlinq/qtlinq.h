@@ -3,6 +3,9 @@
 #pragma once
 
 #include <algorithm>
+#include <bitset>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <new>
 #include <numeric>
@@ -12,13 +15,28 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 #include <QList>
 #include <QSet>
 #include <QString>
+#include <QUuid>
+#include <QtEndian>
 
 namespace qlinq {
+  // Test a list directly. Keep the input list stable while the predicate runs.
+  template <typename T, typename Pred>
+  bool any(const QList<T>& list, Pred pred) {
+    for (const auto& item : list) {
+      if (pred(item)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   template <typename T>
   class Query {
       template <typename Selector>
@@ -173,6 +191,35 @@ namespace qlinq {
         return Query<T>(std::move(result));
       }
 
+      // whereTake: keep the first n matches and stop evaluating the predicate.
+      template <typename Pred>
+      Query<T> whereTake(Pred pred, int n) const {
+        if (n <= 0) {
+          return {};
+        }
+        if (n >= _data.size()) {
+          return where([&pred](const T& item) -> decltype(auto) {
+            return pred(item);
+          });
+        }
+
+        using Size = decltype(_data.size());
+        QList<T> result;
+        const auto end = _data.cend();
+        for (auto current = _data.cbegin(); current != end; ++current) {
+          if (pred(*current)) {
+            if (result.isEmpty()) {
+              result.reserve(qMin<Size>(n, end - current));
+            }
+            result.append(*current);
+            if (--n == 0) {
+              break;
+            }
+          }
+        }
+        return Query<T>(std::move(result));
+      }
+
       // select: project items.
       template <typename Func>
       auto select(Func func) const -> Query<std::decay_t<Projection<Func>>> {
@@ -191,6 +238,19 @@ namespace qlinq {
             }
           }
           return Query<ResultType>(std::move(result));
+        }
+#elif QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+        if constexpr (std::is_same_v<T, ResultType> && std::is_scalar_v<T> && !QTypeInfo<T>::isLarge &&
+                      !QTypeInfo<T>::isStatic && !QTypeInfo<T>::isComplex) {
+          if (size >= 16) {
+            // Qt 5 copies inline primitive slots in bulk when appending a list.
+            result.append(_data);
+            auto output = result.begin();
+            for (const auto& item : _data) {
+              *output++ = func(item);
+            }
+            return Query<ResultType>(std::move(result));
+          }
         }
 #endif
         for (const auto& item : _data) {
@@ -226,6 +286,28 @@ namespace qlinq {
         }
 
         return Query<InnerType>(std::move(result));
+      }
+
+      // flatten: concatenate an existing list of QLists.
+      template <typename List = T, typename Item = typename List::value_type,
+                std::enable_if_t<std::is_same_v<T, QList<Item>>, int> = 0>
+      Query<Item> flatten() const {
+        using Size = decltype(_data.size());
+        Size total = 0;
+        for (const auto& inner : _data) {
+          const auto count = inner.size();
+          if (count > (std::numeric_limits<Size>::max)() - total) {
+            throw std::length_error("qlinq::flatten() result exceeds the QList size limit");
+          }
+          total += count;
+        }
+
+        QList<Item> result;
+        result.reserve(total);
+        for (const auto& inner : _data) {
+          appendInnerList(result, inner);
+        }
+        return Query<Item>(std::move(result));
       }
 
       // take: first n items.
@@ -281,13 +363,7 @@ namespace qlinq {
       // any: does any element match?
       template <typename Pred>
       bool any(Pred pred) const {
-        for (const auto& item : _data) {
-          if (pred(item)) {
-            return true;
-          }
-        }
-
-        return false;
+        return qlinq::any(_data, std::ref(pred));
       }
 
       // all: do all elements match?
@@ -498,6 +574,34 @@ namespace qlinq {
         using Key = std::decay_t<Projection<KeySelector>>;
         QHash<Key, QList<T>> groups;
 
+        if constexpr (std::is_integral_v<Key> && sizeof(Key) <= sizeof(quint64)) {
+          if (_data.size() >= 128) {
+            constexpr int bucketCount = 32;
+            QList<T> buckets[bucketCount];
+            for (const auto& item : _data) {
+              const Key key = keySelector(item);
+              const auto index = static_cast<quint64>(key);
+              if (index < bucketCount) {
+                auto& bucket = buckets[index];
+                if (bucket.isEmpty()) {
+                  // Install the key on its first occurrence, as in the general path.
+                  groups.insert(key, QList<T>{});
+                }
+                bucket.append(item);
+              }
+              else {
+                groups[key].append(item);
+              }
+            }
+            for (int index = 0; index < bucketCount; ++index) {
+              if (!buckets[index].isEmpty()) {
+                groups[static_cast<Key>(index)] = std::move(buckets[index]);
+              }
+            }
+            return groups;
+          }
+        }
+
         for (const auto& item : _data) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
           if constexpr (std::is_same_v<Projection<KeySelector>, Key> && !QTypeInfo<Key>::isRelocatable &&
@@ -532,13 +636,44 @@ namespace qlinq {
 
         result.reserve(_data.size());
 
-        for (const auto& item : _data) {
+        const auto appendIfNew = [&](const T& item) {
           const SeenValue& key = item;
           const auto position = seen.lower_bound(key);
           if (position == seen.end() || seen.key_comp()(key, *position)) {
             seen.emplace_hint(position, key);
             result.append(item);
           }
+        };
+
+        auto current = _data.cbegin();
+        const auto end = _data.cend();
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> && sizeof(T) <= sizeof(quint64)) {
+          if (_data.size() >= 512) {
+            // An ordered set is cheap when only a few values are distinct.
+            const auto prefixEnd = current + 128;
+            for (; current != prefixEnd; ++current) {
+              appendIfNew(*current);
+            }
+            current = appendDistinctInRange(current, end, result, seen);
+            if (current == end) {
+              return Query<T>(std::move(result));
+            }
+            if (result.size() >= distinctHashThreshold) {
+              std::unordered_set<T> hashed(result.cbegin(), result.cend());
+              T previous = *(current - 1);
+              for (; current != end; ++current) {
+                const T value = *current;
+                if (value != previous && hashed.insert(value).second) {
+                  result.append(value);
+                }
+                previous = value;
+              }
+              return Query<T>(std::move(result));
+            }
+          }
+        }
+        for (; current != end; ++current) {
+          appendIfNew(*current);
         }
 
         return Query<T>(std::move(result));
@@ -548,18 +683,51 @@ namespace qlinq {
       template <typename KeySelector>
       Query<T> distinctBy(KeySelector keySelector) const {
         using Key = std::decay_t<Projection<KeySelector>>;
-        std::set<Key> seenKeys;
+        using KeyLess = std::conditional_t<std::is_same_v<Key, QUuid>, UuidKeyLess, std::less<Key>>;
+        std::set<Key, KeyLess> seenKeys;
         QList<T> result;
 
         result.reserve(_data.size());
 
-        for (const auto& item : _data) {
-          Key key = keySelector(item);
+        const auto appendIfNew = [&](const T& item, Key& key) {
           const auto position = seenKeys.lower_bound(key);
-          if (position == seenKeys.end() || seenKeys.key_comp()(key, *position)) {
-            seenKeys.emplace_hint(position, std::move_if_noexcept(key));
-            result.append(item);
+          if (position != seenKeys.end() && !seenKeys.key_comp()(key, *position)) {
+            return;
           }
+          seenKeys.emplace_hint(position, std::move_if_noexcept(key));
+          result.append(item);
+        };
+
+        auto current = _data.cbegin();
+        const auto end = _data.cend();
+        if constexpr (std::is_integral_v<Key> && !std::is_same_v<Key, bool> && sizeof(Key) <= sizeof(quint64)) {
+          if (_data.size() >= 512) {
+            // Use the same hash threshold as distinct() for integral keys.
+            const auto prefixEnd = current + 128;
+            Key previous{};
+            for (; current != prefixEnd; ++current) {
+              const auto& item = *current;
+              previous = keySelector(item);
+              appendIfNew(item, previous);
+            }
+            if (result.size() >= 64) {
+              std::unordered_set<Key> hashed(seenKeys.cbegin(), seenKeys.cend());
+              for (; current != end; ++current) {
+                const auto& item = *current;
+                const Key key = keySelector(item);
+                if (key != previous && hashed.insert(key).second) {
+                  result.append(item);
+                }
+                previous = key;
+              }
+              return Query<T>(std::move(result));
+            }
+          }
+        }
+        for (; current != end; ++current) {
+          const auto& item = *current;
+          Key key = keySelector(item);
+          appendIfNew(item, key);
         }
         return Query<T>(std::move(result));
       }
@@ -754,6 +922,68 @@ namespace qlinq {
         }
         return best;
       }
+
+      static constexpr int distinctHashThreshold = 64;
+
+      // Keep the bitmap storage off the stack for small and non-integral lists.
+      template <typename Iterator>
+      static Q_NEVER_INLINE Iterator appendDistinctInRange(Iterator current, Iterator end, QList<T>& result,
+                                                          std::set<T>& ordered) {
+        // Round the base down to leave room for nearby values below the prefix minimum.
+        constexpr std::size_t slotCount = 8192;
+        using Unsigned = std::make_unsigned_t<T>;
+        const auto lower = static_cast<Unsigned>(*ordered.cbegin());
+        const auto base = static_cast<Unsigned>(lower - lower % (slotCount / 2));
+        const auto slotFor = [base](T value) {
+          return static_cast<Unsigned>(static_cast<Unsigned>(value) - base);
+        };
+        if (slotFor(*ordered.crbegin()) >= slotCount) {
+          return current;
+        }
+
+        const auto prefixSize = result.size();
+        std::bitset<slotCount> seen;
+        for (const T value : std::as_const(result)) {
+          seen[slotFor(value)] = true;
+        }
+        T previous = *(current - 1);
+        for (; current != end; ++current) {
+          const T value = *current;
+          if (value == previous) {
+            continue;
+          }
+          const auto slot = slotFor(value);
+          if (slot >= slotCount) {
+            break;
+          }
+          if (!seen[slot]) {
+            seen[slot] = true;
+            result.append(value);
+          }
+          previous = value;
+        }
+        if (current != end && result.size() < distinctHashThreshold && result.size() != prefixSize) {
+          // Resume the ordered path with any values added by the bitmap.
+          ordered.insert(result.cbegin() + prefixSize, result.cend());
+        }
+        return current;
+      }
+
+      // Only key equivalence matters here. Compare the UUID fields directly.
+      struct UuidKeyLess {
+        bool operator()(const QUuid& lhs, const QUuid& rhs) const noexcept {
+          if (lhs.data1 != rhs.data1) {
+            return lhs.data1 < rhs.data1;
+          }
+          if (lhs.data2 != rhs.data2) {
+            return lhs.data2 < rhs.data2;
+          }
+          if (lhs.data3 != rhs.data3) {
+            return lhs.data3 < rhs.data3;
+          }
+          return qFromBigEndian<quint64>(lhs.data4) < qFromBigEndian<quint64>(rhs.data4);
+        }
+      };
 
       QList<T> _data;
   };
