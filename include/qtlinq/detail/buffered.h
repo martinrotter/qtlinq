@@ -6,6 +6,7 @@
 #include <bitset>
 #include <cstddef>
 #include <functional>
+#include <limits> // Qt 5.15.2's QtEndian needs this included first.
 #include <memory>
 #include <new>
 #include <numeric>
