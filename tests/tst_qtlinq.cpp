@@ -53,6 +53,7 @@ class TestQtLinq : public QObject {
     void distinct_basic();
     void distinct_keeps_first_values_outside_dense_range();
     void distinctBy_keeps_first_uuid_key();
+    void distinctBy_keeps_outlying_integer_keys();
     void reverse_basic();
     void sum_selector();
     void first_basic();
@@ -396,6 +397,34 @@ void TestQtLinq::distinctBy_keeps_first_uuid_key() {
     return keys.at(person.age);
   }).toList();
   QCOMPARE(selected, QList<Person>({people.at(0), people.at(1), people.at(2), people.at(4)}));
+}
+
+void TestQtLinq::distinctBy_keeps_outlying_integer_keys() {
+  QList<Person> people;
+  for (int i = 0; i < 640; ++i) {
+    people.append({QString::number(i), i});
+  }
+
+  for (int key_count : {3, 130}) {
+    QList<int> visited;
+    const auto selected = from(people).distinctBy([&](const Person& person) {
+      const auto i = person.age;
+      visited.append(i);
+      if (i == 132 || i == 135) {
+        return (std::numeric_limits<int>::max)();
+      }
+      if (i == 133 || i == 137) {
+        return (std::numeric_limits<int>::min)();
+      }
+      return i % key_count - 65;
+    }).toList();
+
+    QCOMPARE(selected, people.mid(0, key_count) + QList<Person>({people.at(132), people.at(133)}));
+    QCOMPARE(visited.size(), people.size());
+    for (int i = 0; i < visited.size(); ++i) {
+      QCOMPARE(visited.at(i), i);
+    }
+  }
 }
 
 void TestQtLinq::reverse_basic() {

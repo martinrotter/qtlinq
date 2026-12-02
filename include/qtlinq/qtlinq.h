@@ -710,16 +710,8 @@ namespace qlinq {
               previous = keySelector(item);
               appendIfNew(item, previous);
             }
-            if (result.size() >= 64) {
-              std::unordered_set<Key> hashed(seenKeys.cbegin(), seenKeys.cend());
-              for (; current != end; ++current) {
-                const auto& item = *current;
-                const Key key = keySelector(item);
-                if (key != previous && hashed.insert(key).second) {
-                  result.append(item);
-                }
-                previous = key;
-              }
+            if (result.size() >= distinctHashThreshold) {
+              appendDistinctByFromPrefix(current, end, result, seenKeys, keySelector, previous);
               return Query<T>(std::move(result));
             }
           }
@@ -925,26 +917,39 @@ namespace qlinq {
 
       static constexpr int distinctHashThreshold = 64;
 
+      template <typename Key>
+      class DistinctKeyRange {
+          using Unsigned = std::make_unsigned_t<Key>;
+
+        public:
+          static constexpr std::size_t slotCount = 8192;
+
+          explicit DistinctKeyRange(Key minimum) : _base(static_cast<Unsigned>(minimum)) {
+            // Round down to leave room for nearby values below the prefix minimum.
+            _base -= _base % (slotCount / 2);
+          }
+
+          Unsigned slotFor(Key value) const {
+            return static_cast<Unsigned>(static_cast<Unsigned>(value) - _base);
+          }
+
+        private:
+          Unsigned _base;
+      };
+
       // Keep the bitmap storage off the stack for small and non-integral lists.
       template <typename Iterator>
       static Q_NEVER_INLINE Iterator appendDistinctInRange(Iterator current, Iterator end, QList<T>& result,
                                                           std::set<T>& ordered) {
-        // Round the base down to leave room for nearby values below the prefix minimum.
-        constexpr std::size_t slotCount = 8192;
-        using Unsigned = std::make_unsigned_t<T>;
-        const auto lower = static_cast<Unsigned>(*ordered.cbegin());
-        const auto base = static_cast<Unsigned>(lower - lower % (slotCount / 2));
-        const auto slotFor = [base](T value) {
-          return static_cast<Unsigned>(static_cast<Unsigned>(value) - base);
-        };
-        if (slotFor(*ordered.crbegin()) >= slotCount) {
+        const DistinctKeyRange<T> range(*ordered.cbegin());
+        if (range.slotFor(*ordered.crbegin()) >= range.slotCount) {
           return current;
         }
 
         const auto prefixSize = result.size();
-        std::bitset<slotCount> seen;
+        std::bitset<range.slotCount> seen;
         for (const T value : std::as_const(result)) {
-          seen[slotFor(value)] = true;
+          seen[range.slotFor(value)] = true;
         }
         T previous = *(current - 1);
         for (; current != end; ++current) {
@@ -952,8 +957,8 @@ namespace qlinq {
           if (value == previous) {
             continue;
           }
-          const auto slot = slotFor(value);
-          if (slot >= slotCount) {
+          const auto slot = range.slotFor(value);
+          if (slot >= range.slotCount) {
             break;
           }
           if (!seen[slot]) {
@@ -967,6 +972,56 @@ namespace qlinq {
           ordered.insert(result.cbegin() + prefixSize, result.cend());
         }
         return current;
+      }
+
+      template <typename Key, typename Iterator, typename KeySelector>
+      static Q_NEVER_INLINE void appendDistinctByFromPrefix(Iterator current, Iterator end, QList<T>& result,
+                                                            const std::set<Key>& ordered, KeySelector& keySelector,
+                                                            Key previous) {
+        const DistinctKeyRange<Key> range(*ordered.cbegin());
+        if (range.slotFor(*ordered.crbegin()) >= range.slotCount) {
+          std::unordered_set<Key> hashed(ordered.cbegin(), ordered.cend());
+          for (; current != end; ++current) {
+            const auto& item = *current;
+            const Key key = keySelector(item);
+            if (key != previous && hashed.insert(key).second) {
+              result.append(item);
+            }
+            previous = key;
+          }
+          return;
+        }
+
+        std::bitset<range.slotCount> seen;
+        for (const Key key : ordered) {
+          seen[range.slotFor(key)] = true;
+        }
+        // Keep outlying keys separately so every selector runs once, even when its key is outside the bitmap.
+        std::optional<std::unordered_set<Key>> outliers;
+        for (; current != end; ++current) {
+          const auto& item = *current;
+          const Key key = keySelector(item);
+          if (key == previous) {
+            continue;
+          }
+          previous = key;
+          const auto slot = range.slotFor(key);
+          if (slot < range.slotCount) {
+            if (seen[slot]) {
+              continue;
+            }
+            seen[slot] = true;
+          }
+          else {
+            if (!outliers) {
+              outliers.emplace();
+            }
+            if (!outliers->insert(key).second) {
+              continue;
+            }
+          }
+          result.append(item);
+        }
       }
 
       // Only key equivalence matters here. Compare the UUID fields directly.
