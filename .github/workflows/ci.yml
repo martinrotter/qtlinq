@@ -39,11 +39,14 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           .\build\Release\tst_qtlinq.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\Release\tst_qtlinq_lazy.exe
 
       - name: Run Unit Tests Directly (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
           ./build/tst_qtlinq
+          ./build/tst_qtlinq_lazy
 
       - name: Run Benchmark Tests Directly (Windows)
         if: runner.os == 'Windows'

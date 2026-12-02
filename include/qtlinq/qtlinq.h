@@ -1,31 +1,134 @@
-// For license of this file, see <project-root-folder>/LICENSE.md.
-
+// For license of this file, see the QtLinq LICENSE.
 #pragma once
 
-#include <algorithm>
-#include <bitset>
+#include "detail/buffered.h"
+#include "detail/materialize.h"
+
+#include <QList>
+#include <QString>
+#include <QStringView>
+#include <QtGlobal>
+
 #include <functional>
 #include <limits>
 #include <memory>
-#include <new>
-#include <numeric>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
-#include <unordered_set>
 #include <utility>
 
-#include <QList>
-#include <QSet>
-#include <QString>
-#include <QUuid>
-#include <QtEndian>
-
 namespace qlinq {
-  // Test a list directly. Keep the input list stable while the predicate runs.
+  namespace detail {
+    using Size = decltype(std::declval<const QList<int>&>().size());
+
+    struct SizeHint {
+      Size upper = -1;
+      bool exact = false;
+    };
+
+    template <typename Range, typename Sink>
+    bool scan(Range& range, Sink& sink) {
+      for (const auto& value : range) {
+        if (!sink(value)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Explicit Query<T> variables can hold a lazy chain with an erased plan.
+    template <typename T>
+    struct ListPlan {
+        using Consumer = bool (*)(void*, const T&);
+
+        struct Erased {
+            virtual ~Erased() = default;
+            virtual bool visit(void* context, Consumer consume) const = 0;
+        };
+
+        QList<T> list;
+        std::shared_ptr<const Erased> erased;
+
+        template <typename Sink>
+        bool operator()(Sink& sink) const {
+          if (erased) {
+            auto forward = [&](const T& value) { return sink(value); };
+            return erased->visit(std::addressof(forward), [](void* context, const T& value) {
+              return (*static_cast<decltype(forward)*>(context))(value);
+            });
+          }
+          return scan(list, sink);
+        }
+    };
+
+    template <typename F>
+    class Callback {
+        static constexpr bool copyable = std::is_copy_constructible_v<F>;
+        using Storage = std::conditional_t<copyable, F, std::shared_ptr<F>>;
+
+      public:
+        explicit Callback(F&& func) : _func(store(func)) {}
+
+        auto forTraversal() const {
+          if constexpr (copyable) {
+            return _func;
+          }
+          else {
+            return std::ref(*_func);
+          }
+        }
+
+      private:
+        static Storage store(F& func) {
+          if constexpr (copyable) {
+            return std::move_if_noexcept(func);
+          }
+          else {
+            return std::make_shared<F>(std::move(func));
+          }
+        }
+
+        Storage _func;
+    };
+
+    template <typename>
+    constexpr bool isQuery = false;
+
+    template <typename>
+    constexpr bool isList = false;
+
+    template <typename T>
+    constexpr bool isList<QList<T>> = true;
+
+    template <typename Plan, typename = void>
+    constexpr bool hasCollector = false;
+
+    template <typename Plan>
+    constexpr bool hasCollector<Plan, std::void_t<decltype(std::declval<const Plan&>().collect())>> = true;
+
+    template <typename Plan, typename = void>
+    constexpr bool hasOrderedPrefix = false;
+
+    template <typename Plan>
+    constexpr bool hasOrderedPrefix<Plan, std::void_t<typename Plan::OrderedPrefix>> = true;
+
+    struct ConstantTrue {
+        template <typename T>
+        constexpr bool operator()(const T&) const noexcept {
+          return true;
+        }
+    };
+  }
+
+  template <typename T, typename Plan = detail::ListPlan<T>>
+  class Query;
+
+  namespace detail {
+    template <typename T, typename Plan>
+    constexpr bool isQuery<Query<T, Plan>> = true;
+  }
+
   template <typename T, typename Pred>
   bool any(const QList<T>& list, Pred pred) {
     for (const auto& item : list) {
@@ -33,1025 +136,912 @@ namespace qlinq {
         return true;
       }
     }
-
     return false;
   }
 
-  template <typename T>
+  template <typename T, typename Plan>
   class Query {
-      template <typename Selector>
-      using Projection = decltype(std::declval<Selector&>()(std::declval<const T&>()));
+      template <typename Func>
+      using Projection = decltype(std::declval<Func&>()(std::declval<const T&>()));
 
-      // Borrow known string types for comparison. Store the winning key by value.
-      template <typename Selector>
-      using ExtremumCandidate = std::conditional_t<std::is_same_v<Projection<Selector>, const QString&> ||
-                                                     std::is_same_v<Projection<Selector>, const std::string&>,
-                                                   Projection<Selector>, std::decay_t<Projection<Selector>>>;
+      using Size = detail::Size;
+      static constexpr bool root = std::is_same_v<Plan, detail::ListPlan<T>>;
+      using PlanStorage = std::conditional_t<root, Plan, std::optional<Plan>>;
 
     public:
       using value_type = T;
 
       Query() = default;
-      explicit Query(const QList<T>& list) : _data(list) {}
-      explicit Query(QList<T>&& list) : _data(std::move(list)) {}
+      explicit Query(const QList<T>& list) : _plan{list, {}} {}
+      explicit Query(QList<T>&& list) : _plan{std::move(list), {}} {}
+      Query(const Query&) = default;
+      Query(Query&&) = default;
 
-      // Factory.
-      static Query<T> from(const QList<T>& list) {
-        return Query<T>(list);
+      Query& operator=(const Query& other) {
+        return assign(other);
       }
 
-      static Query<T> from(QList<T>&& list) {
-        return Query<T>(std::move(list));
+      Query& operator=(Query&& other) {
+        return assign(std::move(other));
       }
 
-      // Basic iteration.
-      auto begin() {
-        return _data.begin();
+      template <typename OtherPlan, std::enable_if_t<root && !std::is_same_v<Plan, OtherPlan>, int> = 0>
+      Query(Query<T, OtherPlan> query) : _hint(query.hint()) {
+        _plan.erased = std::make_shared<Box<OtherPlan>>(std::move(query));
       }
 
-      auto end() {
-        return _data.end();
-      }
+      static Query<T> from(const QList<T>& list) { return Query<T>(list); }
+      static Query<T> from(QList<T>&& list) { return Query<T>(std::move(list)); }
 
-      auto begin() const {
-        return _data.begin();
-      }
+      auto begin() { return materialized().begin(); }
+      auto end() { return materialized().end(); }
+      auto begin() const { return std::as_const(materialized()).begin(); }
+      auto end() const { return std::as_const(materialized()).end(); }
 
-      auto end() const {
-        return _data.end();
-      }
-
-      // Materialization.
       QList<T> toList() const {
-        return _data;
+        if (const auto* list = concrete()) {
+          return *list;
+        }
+        if constexpr (detail::hasCollector<Plan>) {
+          if (_plan) {
+            if (auto result = _plan->collect()) {
+              return std::move(*result);
+            }
+          }
+        }
+        QList<T> result;
+        const auto limit = hint();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        if constexpr (std::is_scalar_v<T>) {
+          if (limit.exact && limit.upper > 0) {
+            result.resizeForOverwrite(limit.upper);
+            auto* next = result.data();
+            visit([&](const T& value) {
+              *next++ = value;
+              return true;
+            });
+            return result;
+          }
+          constexpr Size localCapacity = 64;
+          if (limit.upper > 0 && limit.upper <= localCapacity) {
+            T values[localCapacity];
+            auto* next = values;
+            visit([&](const T& value) {
+              *next++ = value;
+              return true;
+            });
+            return QList<T>(values, next);
+          }
+        }
+#endif
+        visit([&](auto&& value) {
+          if (limit.upper > 0 && result.isEmpty()) {
+            result.reserve(limit.upper);
+          }
+          result.append(std::forward<decltype(value)>(value));
+          return true;
+        });
+        return result;
       }
 
-      int size() const {
-        return _data.size();
-      }
+      int size() const { return count(); }
 
       int count() const {
-        return _data.size();
+        if (const auto* list = concrete()) {
+          return checkedCount(list->size());
+        }
+        qint64 found = 0;
+        visit([&](const T&) { ++found; return true; });
+        return checkedCount(found);
       }
 
       bool isEmpty() const {
-        return _data.isEmpty();
+        if (const auto* list = concrete()) {
+          return list->isEmpty();
+        }
+        return visit([](const T&) { return false; });
       }
 
-      // ofType<U> : filters elements where dynamic_cast<U>(item) succeeds.
-      template <typename U>
-      Query<U> ofType() const {
-        static_assert(std::is_pointer<T>::value, "ofType<U>(): Source sequence type must be a pointer.");
-        static_assert(std::is_pointer<U>::value, "ofType<U>(): Target sequence type must be a pointer.");
-
-        using FromPointee = typename std::remove_pointer<T>::type;
-        using ToPointee = typename std::remove_pointer<U>::type;
-
-        static_assert(std::is_base_of<FromPointee, ToPointee>::value || std::is_base_of<ToPointee, FromPointee>::value,
-                      "ofType<U>() requires convertible pointer types "
-                      "(derived/base relationship missing).");
-
-        QList<U> result;
-
-        const auto size = _data.size();
-        result.reserve(size);
-
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-        if (size >= 8) {
-          result.resizeForOverwrite(size);
-          auto* const begin = result.data();
-          auto* output = begin;
-          for (auto ptr : _data) {
-            if (auto casted = dynamic_cast<U>(ptr)) {
-              *output++ = casted;
-            }
-          }
-          result.resize(output - begin);
-          return Query<U>(std::move(result));
-        }
-#endif
-
-        for (auto ptr : _data) {
-          if (auto casted = dynamic_cast<U>(ptr)) {
-            result.append(casted);
-          }
-        }
-
-        return Query<U>(std::move(result));
-      }
-
-      // where: filter items.
       template <typename Pred>
-      Query<T> where(Pred pred) const {
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
-        for (; current != end; ++current) {
-          if (pred(*current)) {
-            break;
-          }
-        }
-        if (current == end) {
-          return {};
-        }
-
-        QList<T> result;
-        const auto capacity = static_cast<decltype(_data.size())>(end - current);
-        result.reserve(capacity);
-        result.append(*current);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-        if constexpr (std::is_pointer_v<T>) {
-          if (capacity >= 16) {
-            for (++current; current != end; ++current) {
-              if (pred(*current)) {
-                break;
-              }
-            }
-            if (current == end) {
-              return Query<T>(std::move(result));
-            }
-            result.resizeForOverwrite(capacity);
-            auto* const begin = result.data();
-            auto* output = begin + 1;
-            *output++ = *current;
-            for (++current; current != end; ++current) {
-              if (pred(*current)) {
-                *output++ = *current;
-              }
-            }
-            result.resize(output - begin);
-            return Query<T>(std::move(result));
-          }
-        }
-#endif
-        for (++current; current != end; ++current) {
-          if (pred(*current)) {
-            result.append(*current);
-          }
-        }
-        return Query<T>(std::move(result));
-      }
-
-      // whereTake: keep the first n matches and stop evaluating the predicate.
+      auto where(Pred pred) const& { return filter(*this, std::move(pred)); }
       template <typename Pred>
-      Query<T> whereTake(Pred pred, int n) const {
-        if (n <= 0) {
-          return {};
-        }
-        if (n >= _data.size()) {
-          return where([&pred](const T& item) -> decltype(auto) {
-            return pred(item);
-          });
-        }
+      auto where(Pred pred) && { return filter(std::move(*this), std::move(pred)); }
 
-        using Size = decltype(_data.size());
-        QList<T> result;
-        const auto end = _data.cend();
-        for (auto current = _data.cbegin(); current != end; ++current) {
-          if (pred(*current)) {
-            if (result.isEmpty()) {
-              result.reserve(qMin<Size>(n, end - current));
-            }
-            result.append(*current);
-            if (--n == 0) {
-              break;
-            }
-          }
-        }
-        return Query<T>(std::move(result));
-      }
+      template <typename Pred>
+      auto whereTake(Pred pred, int n) const& { return filter(*this, std::move(pred)).take(n); }
+      template <typename Pred>
+      auto whereTake(Pred pred, int n) && { return filter(std::move(*this), std::move(pred)).take(n); }
 
-      // select: project items.
       template <typename Func>
-      auto select(Func func) const -> Query<std::decay_t<Projection<Func>>> {
-        using ResultType = std::decay_t<Projection<Func>>;
-
-        QList<ResultType> result;
-        const auto size = _data.size();
-        result.reserve(size);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-        if constexpr (std::is_scalar_v<ResultType>) {
-          if (size != 0) {
-            result.resizeForOverwrite(size);
-            auto* output = result.data();
-            for (const auto& item : _data) {
-              *output++ = func(item);
-            }
-          }
-          return Query<ResultType>(std::move(result));
-        }
-#elif QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        if constexpr (std::is_same_v<T, ResultType> && std::is_scalar_v<T> && !QTypeInfo<T>::isLarge &&
-                      !QTypeInfo<T>::isStatic && !QTypeInfo<T>::isComplex) {
-          if (size >= 16) {
-            // Qt 5 copies inline primitive slots in bulk when appending a list.
-            result.append(_data);
-            auto output = result.begin();
-            for (const auto& item : _data) {
-              *output++ = func(item);
-            }
-            return Query<ResultType>(std::move(result));
-          }
-        }
-#endif
-        for (const auto& item : _data) {
-          result.append(func(item));
-        }
-        return Query<ResultType>(std::move(result));
-      }
-
-      // selectMany: project each item to a sequence and flatten.
+      auto select(Func func) const& { return project(*this, std::move(func)); }
       template <typename Func>
-      auto selectMany(Func func) const -> Query<std::decay_t<decltype(*std::declval<Projection<Func>&>().begin())>> {
-        using InnerList = Projection<Func>;
-        using InnerType = std::decay_t<decltype(*std::declval<InnerList&>().begin())>;
+      auto select(Func func) && { return project(std::move(*this), std::move(func)); }
 
-        using Sequence = std::remove_const_t<InnerList>;
-        QList<InnerType> result;
+      template <typename Func>
+      auto selectMany(Func func) const& { return expand(*this, std::move(func)); }
+      template <typename Func>
+      auto selectMany(Func func) && { return expand(std::move(*this), std::move(func)); }
 
-        for (const auto& item : _data) {
-          InnerList inner = func(item);
-          if constexpr (std::is_same_v<Sequence, QList<InnerType>> ||
-                        std::is_same_v<Sequence, const QList<InnerType>&>) {
-            appendInnerList(result, inner);
-          }
-          else if constexpr (std::is_same_v<Sequence, Query<InnerType>> ||
-                             std::is_same_v<Sequence, const Query<InnerType>&>) {
-            appendInnerList(result, inner._data);
-          }
-          else {
-            for (const auto& x : inner) {
-              result.append(x);
-            }
-          }
-        }
-
-        return Query<InnerType>(std::move(result));
-      }
-
-      // flatten: concatenate an existing list of QLists.
       template <typename List = T, typename Item = typename List::value_type,
                 std::enable_if_t<std::is_same_v<T, QList<Item>>, int> = 0>
-      Query<Item> flatten() const {
-        using Size = decltype(_data.size());
-        Size total = 0;
-        for (const auto& inner : _data) {
-          const auto count = inner.size();
-          if (count > (std::numeric_limits<Size>::max)() - total) {
-            throw std::length_error("qlinq::flatten() result exceeds the QList size limit");
-          }
-          total += count;
-        }
+      auto flatten() const& { return expand<true>(*this, listIdentity<Item>()); }
+      template <typename List = T, typename Item = typename List::value_type,
+                std::enable_if_t<std::is_same_v<T, QList<Item>>, int> = 0>
+      auto flatten() && { return expand<true>(std::move(*this), listIdentity<Item>()); }
 
-        QList<Item> result;
-        result.reserve(total);
-        for (const auto& inner : _data) {
-          appendInnerList(result, inner);
-        }
-        return Query<Item>(std::move(result));
-      }
+      auto take(int n) const& { return slice<true>(*this, n); }
+      auto take(int n) && { return slice<true>(std::move(*this), n); }
+      auto skip(int n) const& { return slice<false>(*this, n); }
+      auto skip(int n) && { return slice<false>(std::move(*this), n); }
 
-      // take: first n items.
-      Query<T> take(int n) const {
-        if (n <= 0) {
-          return Query<T>(QList<T>{});
-        }
+      template <typename U>
+      auto ofType() const& { return cast<U>(*this); }
+      template <typename U>
+      auto ofType() && { return cast<U>(std::move(*this)); }
 
-        if (n >= _data.size()) {
-          return *this;
-        }
-
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        return Query<T>(_data.mid(0, n));
-#else
-        return Query<T>(_data.first(n));
-#endif
-      }
-
-      // skip: skip first n items.
-      Query<T> skip(int n) const {
-        if (n <= 0) {
-          return *this;
-        }
-
-        if (n >= _data.size()) {
-          return Query<T>(QList<T>{});
-        }
-
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        return Query<T>(_data.mid(n));
-#else
-        return Query<T>(_data.sliced(n));
-#endif
-      }
-
-      // orderBy: sort by key selector (ascending).
       template <typename KeySelector>
-      Query<T> orderBy(KeySelector keySelector) const {
-        return stableOrder([&](const T& a, const T& b) {
-          return keySelector(a) < keySelector(b);
-        });
-      }
-
-      // orderByDescending: sort by key selector (descending).
+      auto distinctBy(KeySelector selector) const& { return unique(*this, std::move(selector)); }
       template <typename KeySelector>
-      Query<T> orderByDescending(KeySelector keySelector) const {
-        return stableOrder([&](const T& a, const T& b) {
-          return keySelector(a) > keySelector(b);
-        });
-      }
+      auto distinctBy(KeySelector selector) && { return unique(std::move(*this), std::move(selector)); }
 
-      // any: does any element match?
+      auto distinct() const& { return unique<true>(*this, identity()); }
+      auto distinct() && { return unique<true>(std::move(*this), identity()); }
+
+      template <typename KeySelector>
+      auto orderBy(KeySelector selector) const& { return order<false>(*this, std::move(selector)); }
+      template <typename KeySelector>
+      auto orderBy(KeySelector selector) && { return order<false>(std::move(*this), std::move(selector)); }
+
+      template <typename KeySelector>
+      auto orderByDescending(KeySelector selector) const& { return order<true>(*this, std::move(selector)); }
+      template <typename KeySelector>
+      auto orderByDescending(KeySelector selector) && { return order<true>(std::move(*this), std::move(selector)); }
+
+      auto reverse() const& { return reversed(*this); }
+      auto reverse() && { return reversed(std::move(*this)); }
+
       template <typename Pred>
       bool any(Pred pred) const {
-        return qlinq::any(_data, std::ref(pred));
-      }
-
-      // all: do all elements match?
-      template <typename Pred>
-      bool all(Pred pred) const {
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
-        if (current == end) {
-          return true;
+        if (const auto* list = concrete()) {
+          return qlinq::any(*list, std::ref(pred));
         }
-        if (!pred(*current)) {
-          return false;
-        }
-        ++current;
-        const auto remaining = end - current;
-        if (remaining >= 32) {
-          const auto fails = [&pred](const T& item) {
-            return static_cast<bool>(!pred(item));
-          };
-          const auto blockEnd = end - remaining % 4;
-          for (; current != blockEnd; current += 4) {
-            if (fails(current[0]) || fails(current[1]) || fails(current[2]) || fails(current[3])) {
-              return false;
-            }
-          }
-        }
-        for (; current != end; ++current) {
-          if (!pred(*current)) {
+        return !visit([&](const T& value) {
+          if (pred(value)) {
             return false;
           }
-        }
-        return true;
+          return true;
+        });
       }
 
-      // min: return smallest element (requires operator< on T).
-      std::optional<T> min() const {
-        if (_data.isEmpty()) {
-          return std::nullopt;
+      template <typename Pred>
+      bool all(Pred pred) const {
+        if (const auto* list = concrete()) {
+          return detail::allList(*list, pred);
         }
-
-        if constexpr (std::is_integral_v<T>) {
-          return integralExtremum<true>();
-        }
-
-        const T* best = &_data.first();
-
-        for (const auto& item : _data) {
-          if (item < *best) {
-            best = &item;
-          }
-        }
-
-        return *best;
+        return visit([&](const T& value) { return !pred(value) ? false : true; });
       }
 
-      // min(selector): return the minimum selector value (not the element).
-      template <typename KeySelector>
-      auto min(KeySelector keySelector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
-        using R = std::decay_t<Projection<KeySelector>>;
-
-        if (_data.isEmpty()) {
-          return std::nullopt;
-        }
-
-        std::optional<R> bestValue;
-        for (const auto& item : _data) {
-          ExtremumCandidate<KeySelector> k = keySelector(item);
-
-          if (!bestValue.has_value() || k < *bestValue) {
-            bestValue = k;
-          }
-        }
-
-        return bestValue;
-      }
-
-      // min with key selector (like LINQ's MinBy).
-      template <typename KeySelector>
-      std::optional<T> minBy(KeySelector keySelector) const {
-        if (_data.isEmpty()) {
-          return std::nullopt;
-        }
-
-        const T* best = &_data.first();
-        auto bestKey = keySelector(*best);
-
-        for (const auto& item : _data) {
-          ExtremumCandidate<KeySelector> k = keySelector(item);
-
-          if (k < bestKey) {
-            best = &item;
-            bestKey = k;
-          }
-        }
-
-        return *best;
-      }
-
-      // max: return largest element (requires operator< on T).
-      std::optional<T> max() const {
-        if (_data.isEmpty()) {
-          return std::nullopt;
-        }
-
-        if constexpr (std::is_integral_v<T>) {
-          return integralExtremum<false>();
-        }
-
-        const T* best = &_data.first();
-
-        for (const auto& item : _data) {
-          if (*best < item) {
-            best = &item;
-          }
-        }
-
-        return *best;
-      }
-
-      // max(selector): return the maximum selector value (not the element).
-      template <typename KeySelector>
-      auto max(KeySelector keySelector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
-        using R = std::decay_t<Projection<KeySelector>>;
-
-        if (_data.isEmpty()) {
-          return std::nullopt;
-        }
-
-        std::optional<R> bestValue;
-        for (const auto& item : _data) {
-          ExtremumCandidate<KeySelector> k = keySelector(item);
-
-          if (!bestValue.has_value() || *bestValue < k) {
-            bestValue = k;
-          }
-        }
-
-        return bestValue;
-      }
-
-      // max with key selector (like LINQ's MaxBy).
-      template <typename KeySelector>
-      std::optional<T> maxBy(KeySelector keySelector) const {
-        if (_data.isEmpty()) {
-          return std::nullopt;
-        }
-
-        const T* best = &_data.first();
-        auto bestKey = keySelector(*best);
-
-        for (const auto& item : _data) {
-          ExtremumCandidate<KeySelector> k = keySelector(item);
-
-          if (bestKey < k) {
-            best = &item;
-            bestKey = k;
-          }
-        }
-
-        return *best;
-      }
-
-      // count(value) – count occurrences of a specific value.
       int count(const T& value) const {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        constexpr bool usesContiguousStorage = true;
-#else
-        constexpr bool usesContiguousStorage = sizeof(T) == sizeof(void*);
-#endif
-        if constexpr (usesContiguousStorage && (std::is_integral_v<T> || std::is_pointer_v<T>)) {
-          if (_data.size() >= 16) {
-            return static_cast<int>(_data.count(value));
-          }
+        if (const auto* list = concrete()) {
+          return checkedCount(detail::countList(*list, value));
         }
-
-        int c = 0;
-        for (const auto& item : _data) {
+        qint64 found = 0;
+        visit([&](const T& item) {
           if (item == value) {
-            ++c;
+            ++found;
           }
-        }
-        return c;
+          return true;
+        });
+        return checkedCount(found);
       }
 
-      // for_each – apply a lambda to every element.
       template <typename Func>
       void for_each(Func func) const {
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
         if constexpr (!std::is_pointer_v<T>) {
-          if (current == end) {
-            return;
-          }
-          for (auto blocks = (end - current) / 4; blocks > 0; --blocks, current += 4) {
-            func(current[0]);
-            func(current[1]);
-            func(current[2]);
-            func(current[3]);
-          }
-        }
-        for (; current != end; ++current) {
-          func(*current);
-        }
-      }
-
-      template <typename KeySelector>
-      auto groupBy(KeySelector keySelector) const {
-        using Key = std::decay_t<Projection<KeySelector>>;
-        QHash<Key, QList<T>> groups;
-
-        if constexpr (std::is_integral_v<Key> && sizeof(Key) <= sizeof(quint64)) {
-          if (_data.size() >= 128) {
-            constexpr int bucketCount = 32;
-            QList<T> buckets[bucketCount];
-            for (const auto& item : _data) {
-              const Key key = keySelector(item);
-              const auto index = static_cast<quint64>(key);
-              if (index < bucketCount) {
-                auto& bucket = buckets[index];
-                if (bucket.isEmpty()) {
-                  // Install the key on its first occurrence, as in the general path.
-                  groups.insert(key, QList<T>{});
-                }
-                bucket.append(item);
-              }
-              else {
-                groups[key].append(item);
-              }
-            }
-            for (int index = 0; index < bucketCount; ++index) {
-              if (!buckets[index].isEmpty()) {
-                groups[static_cast<Key>(index)] = std::move(buckets[index]);
-              }
-            }
-            return groups;
-          }
-        }
-
-        for (const auto& item : _data) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
-          if constexpr (std::is_same_v<Projection<KeySelector>, Key> && !QTypeInfo<Key>::isRelocatable &&
-                        std::is_nothrow_move_constructible_v<Key>) {
-            groups.tryEmplace(keySelector(item)).iterator.value().append(item);
-            continue;
-          }
-#endif
-          groups[keySelector(item)].append(item);
-        }
-
-        return groups;
-      }
-
-      // indexOf(predicate) - return index of first matching element, or -1 if not found.
-      template <typename Pred>
-      int indexOf(Pred pred) const {
-        for (int i = 0; i < _data.size(); ++i) {
-          if (pred(_data[i])) {
-            return i;
-          }
-        }
-
-        return -1;
-      }
-
-      // distinct: keep the first value in each ordering-equivalent group.
-      Query<T> distinct() const {
-        using SeenValue = std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
-        std::set<SeenValue> seen;
-        QList<T> result;
-
-        result.reserve(_data.size());
-
-        const auto appendIfNew = [&](const T& item) {
-          const SeenValue& key = item;
-          const auto position = seen.lower_bound(key);
-          if (position == seen.end() || seen.key_comp()(key, *position)) {
-            seen.emplace_hint(position, key);
-            result.append(item);
-          }
-        };
-
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
-        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> && sizeof(T) <= sizeof(quint64)) {
-          if (_data.size() >= 512) {
-            // An ordered set is cheap when only a few values are distinct.
-            const auto prefixEnd = current + 128;
-            for (; current != prefixEnd; ++current) {
-              appendIfNew(*current);
-            }
-            current = appendDistinctInRange(current, end, result, seen);
+          if (const auto* list = concrete()) {
+            auto current = list->cbegin();
+            const auto end = list->cend();
             if (current == end) {
-              return Query<T>(std::move(result));
+              return;
             }
-            if (result.size() >= distinctHashThreshold) {
-              std::unordered_set<T> hashed(result.cbegin(), result.cend());
-              T previous = *(current - 1);
-              for (; current != end; ++current) {
-                const T value = *current;
-                if (value != previous && hashed.insert(value).second) {
-                  result.append(value);
-                }
-                previous = value;
-              }
-              return Query<T>(std::move(result));
+            for (auto blocks = (end - current) / 4; blocks > 0; --blocks, current += 4) {
+              func(current[0]);
+              func(current[1]);
+              func(current[2]);
+              func(current[3]);
             }
-          }
-        }
-        for (; current != end; ++current) {
-          appendIfNew(*current);
-        }
-
-        return Query<T>(std::move(result));
-      }
-
-      // distinctBy – remove duplicates based on a key selector.
-      template <typename KeySelector>
-      Query<T> distinctBy(KeySelector keySelector) const {
-        using Key = std::decay_t<Projection<KeySelector>>;
-        using KeyLess = std::conditional_t<std::is_same_v<Key, QUuid>, UuidKeyLess, std::less<Key>>;
-        std::set<Key, KeyLess> seenKeys;
-        QList<T> result;
-
-        result.reserve(_data.size());
-
-        const auto appendIfNew = [&](const T& item, Key& key) {
-          const auto position = seenKeys.lower_bound(key);
-          if (position != seenKeys.end() && !seenKeys.key_comp()(key, *position)) {
+            for (; current != end; ++current) {
+              func(*current);
+            }
             return;
           }
-          seenKeys.emplace_hint(position, std::move_if_noexcept(key));
-          result.append(item);
-        };
-
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
-        if constexpr (std::is_integral_v<Key> && !std::is_same_v<Key, bool> && sizeof(Key) <= sizeof(quint64)) {
-          if (_data.size() >= 512) {
-            // Use the same hash threshold as distinct() for integral keys.
-            const auto prefixEnd = current + 128;
-            Key previous{};
-            for (; current != prefixEnd; ++current) {
-              const auto& item = *current;
-              previous = keySelector(item);
-              appendIfNew(item, previous);
-            }
-            if (result.size() >= distinctHashThreshold) {
-              appendDistinctByFromPrefix(current, end, result, seenKeys, keySelector, previous);
-              return Query<T>(std::move(result));
-            }
-          }
         }
-        for (; current != end; ++current) {
-          const auto& item = *current;
-          Key key = keySelector(item);
-          appendIfNew(item, key);
-        }
-        return Query<T>(std::move(result));
+        visitEach(func);
       }
 
-      // reverse – return elements in reversed order.
-      Query<T> reverse() const {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        if constexpr (!std::is_trivially_copyable_v<T>) {
-          return Query<T>(QList<T>(_data.crbegin(), _data.crend()));
-        }
-#elif QT_VERSION >= QT_VERSION_CHECK(5, 13, 0)
-        if constexpr (QTypeInfo<T>::isLarge || QTypeInfo<T>::isStatic) {
-          QList<T> result = _data;
-          result.detach();
-          for (int first = 0, last = result.size() - 1; first < last; ++first, --last) {
-            result.swapItemsAt(first, last);
-          }
-          return Query<T>(std::move(result));
-        }
-#endif
-        QList<T> result = _data;
-        std::reverse(result.begin(), result.end());
-        return Query<T>(std::move(result));
-      }
-
-      // sum(selector) – sum values produced by selector.
-      template <typename Selector>
-      auto sum(Selector selector) const -> std::decay_t<Projection<Selector>> {
-        using R = std::decay_t<Projection<Selector>>;
-        R total{};
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
-        if constexpr (std::is_integral_v<R> && !std::is_same_v<R, bool> && !std::is_pointer_v<T>) {
-          for (auto blocks = _data.size() / 4; blocks > 0; --blocks, current += 4) {
-            total += selector(current[0]);
-            total += selector(current[1]);
-            total += selector(current[2]);
-            total += selector(current[3]);
-          }
-        }
-        for (; current != end; ++current) {
-          total += selector(*current);
-        }
-        return total;
-      }
-
-      // first(): return first element, throw if empty.
-      T first() const {
-        if (_data.isEmpty()) {
-          throw std::runtime_error("qlinq::first() called on an empty sequence");
-        }
-
-        return _data.first();
-      }
-
-      // first(predicate): return first matching element, throw if not found.
-      template <typename Pred>
-      T first(Pred pred) const {
-        for (const auto& item : _data) {
-          if (pred(item)) {
-            return item;
-          }
-        }
-
-        throw std::runtime_error("qlinq::first(predicate) found no matching element");
-      }
-
-      // firstOrDefault: optional first element.
-      std::optional<T> firstOrDefault() const {
-        if (_data.isEmpty()) {
-          return std::nullopt;
-        }
-
-        return _data.first();
-      }
-
-      // firstOrDefault: optional first element matching predicate.
-      template <typename Pred>
-      std::optional<T> firstOrDefault(Pred pred) const {
-        for (const auto& item : _data) {
-          if (pred(item)) {
-            return item;
-          }
-        }
-
-        return std::nullopt;
-      }
-
-      // aggregate: fold with seed.
       template <typename Acc, typename Func>
       Acc aggregate(Acc seed, Func func) const {
-        if constexpr (std::is_integral_v<Acc> && !std::is_pointer_v<T>) {
-          for_each([&](const T& item) {
-            seed = func(seed, item);
-          });
-        }
-        else {
-          for (const auto& item : _data) {
-            seed = func(seed, item);
-          }
-        }
+        auto combine = [&](const T& item) { seed = func(seed, item); };
+        visitEach(combine);
         return seed;
       }
 
+      template <typename Func>
+      auto sum(Func func) const -> std::decay_t<Projection<Func>> {
+        std::decay_t<Projection<Func>> total{};
+        auto add = [&](const T& item) { total += func(item); };
+        visitEach(add);
+        return total;
+      }
+
+      template <typename Pred>
+      int indexOf(Pred pred) const {
+        qint64 index = 0;
+        const auto exhausted = visit([&](const T& item) {
+          if (pred(item)) {
+            return false;
+          }
+          ++index;
+          return true;
+        });
+        return exhausted ? -1 : checkedCount(index);
+      }
+
+      std::optional<T> firstOrDefault() const { return firstOrDefault(detail::ConstantTrue{}); }
+
+      template <typename Pred>
+      std::optional<T> firstOrDefault(Pred pred) const {
+        std::optional<T> result;
+        visit([&](auto&& item) {
+          if (pred(static_cast<const T&>(item))) {
+            result.emplace(std::forward<decltype(item)>(item));
+            return false;
+          }
+          return true;
+        });
+        return result;
+      }
+
+      T first() const {
+        auto result = firstOrDefault();
+        if (!result) {
+          throw std::runtime_error("qlinq::first() called on an empty sequence");
+        }
+        return std::move_if_noexcept(*result);
+      }
+
+      template <typename Pred>
+      T first(Pred pred) const {
+        auto result = firstOrDefault(std::move_if_noexcept(pred));
+        if (!result) {
+          throw std::runtime_error("qlinq::first(predicate) found no matching element");
+        }
+        return std::move_if_noexcept(*result);
+      }
+
+      std::optional<T> min() const { return smallest<true>(); }
+      std::optional<T> max() const { return smallest<false>(); }
+
+      template <typename KeySelector>
+      auto min(KeySelector selector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
+        return extremumKey<true>(selector);
+      }
+      template <typename KeySelector>
+      auto max(KeySelector selector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
+        return extremumKey<false>(selector);
+      }
+      template <typename KeySelector>
+      std::optional<T> minBy(KeySelector selector) const { return extremumItem<true>(selector); }
+      template <typename KeySelector>
+      std::optional<T> maxBy(KeySelector selector) const { return extremumItem<false>(selector); }
+
+      template <typename KeySelector>
+      auto groupBy(KeySelector selector) const {
+        return detail::groupValues<T>(selector, [&](auto&& consumer) { return visit(consumer); });
+      }
+
     private:
-      template <typename>
+      template <typename, typename>
       friend class Query;
 
-      template <typename U>
-      static void appendInnerList(QList<U>& result, const QList<U>& inner) {
+      template <typename OtherPlan>
+      struct Box : detail::ListPlan<T>::Erased {
+          explicit Box(Query<T, OtherPlan> query) : query(std::move(query)) {}
+
+          bool visit(void* context, typename detail::ListPlan<T>::Consumer consume) const override {
+            return query.visit([&](const T& item) { return consume(context, item); });
+          }
+
+          Query<T, OtherPlan> query;
+      };
+
+      Query(Plan&& plan, detail::SizeHint hint) : _plan(std::move(plan)), _hint(hint) {}
+
+      template <typename Other>
+      Query& assign(Other&& other) {
+        if (this == &other) {
+          return *this;
+        }
+        if constexpr (root) {
+          _plan = std::forward<Other>(other)._plan;
+        }
+        else {
+          // Capturing lambdas in C++17 are constructible and have deleted assignment.
+          _cache.reset();
+          if (other._plan) {
+            _plan.emplace(*std::forward<Other>(other)._plan);
+          }
+          else {
+            _plan.reset();
+          }
+        }
+        _hint = other._hint;
+        _cache = std::forward<Other>(other)._cache;
+        return *this;
+      }
+
+      static int checkedCount(qint64 value) {
+        if (value > (std::numeric_limits<int>::max)()) {
+          throw std::length_error("qlinq count or index exceeds the int limit");
+        }
+        return static_cast<int>(value);
+      }
+
+      template <typename U, typename Self, typename Stage>
+      static auto pipe(Self&& self, Stage stage, detail::SizeHint hint) {
+        auto plan = [previous = std::forward<Self>(self), stage = std::move(stage)](auto& sink) {
+          return stage(previous, sink);
+        };
+        return Query<U, decltype(plan)>(std::move(plan), hint);
+      }
+
+      template <typename Sink>
+      bool visit(Sink&& sink) const {
+        if (_cache) {
+          return detail::scan(std::as_const(*_cache), sink);
+        }
+        if constexpr (root) {
+          return _plan(sink);
+        }
+        else {
+          return !_plan || (*_plan)(sink);
+        }
+      }
+
+      template <typename Func>
+      void visitEach(Func& func) const {
+        visit([&](const T& item) { func(item); return true; });
+      }
+
+      const QList<T>* concrete() const {
+        if (_cache) {
+          return &*_cache;
+        }
+        if constexpr (root) {
+          if (!_plan.erased) {
+            return &_plan.list;
+          }
+        }
+        return nullptr;
+      }
+
+      detail::SizeHint hint() const {
+        if (const auto* list = concrete()) {
+          return {list->size(), true};
+        }
+        if constexpr (!root) {
+          if (!_plan) {
+            return {0, true};
+          }
+        }
+        return _hint;
+      }
+
+      QList<T>& materialized() const {
+        if constexpr (root) {
+          if (!_plan.erased) {
+            return _plan.list;
+          }
+        }
+        if (!_cache) {
+          _cache.emplace(toList());
+        }
+        return *_cache;
+      }
+
+      static auto identity() { return [](const T& item) -> const T& { return item; }; }
+
+      template <typename Item>
+      static auto listIdentity() { return [](const QList<Item>& list) -> const QList<Item>& { return list; }; }
+
+      template <typename Self, typename Pred>
+      static auto filter(Self&& self, Pred&& pred) {
+        const auto upper = self.hint().upper;
+        using Next = FilterPlan<Pred>;
+        return Query<T, Next>(Next{std::forward<Self>(self), detail::Callback<Pred>(std::move(pred))}, {upper, false});
+      }
+
+      template <typename Self, typename Func>
+      static auto project(Self&& self, Func&& func) {
+        using U = std::decay_t<Projection<Func>>;
+        const auto limit = self.hint();
+        using Next = ProjectPlan<Func, U>;
+        return Query<U, Next>(Next{std::forward<Self>(self), detail::Callback<Func>(std::move(func))}, limit);
+      }
+
+      template <bool Direct = false, typename Self, typename Func>
+      static auto expand(Self&& self, Func&& func) {
+        using Inner = Projection<Func>;
+        using U = std::decay_t<decltype(*std::declval<Inner&>().begin())>;
+        using Next = ExpandPlan<Direct, Func, U>;
+        return Query<U, Next>(Next{std::forward<Self>(self), detail::Callback<Func>(std::move(func))}, {});
+      }
+
+      template <bool Take, typename Self>
+      static auto slice(Self&& self, int n) {
+        const auto count = static_cast<Size>(qMax(0, n));
+        auto limit = self.hint();
+        if constexpr (Take) {
+          limit.upper = limit.upper < 0 ? count : qMin(limit.upper, count);
+        }
+        else if (limit.upper >= 0) {
+          limit.upper = qMax<Size>(0, limit.upper - count);
+        }
+        using Next = SlicePlan<Take>;
+        return Query<T, Next>(Next{std::forward<Self>(self), count}, limit);
+      }
+
+      template <typename U, typename Self>
+      static auto cast(Self&& self) {
+        static_assert(std::is_pointer_v<T> && std::is_pointer_v<U>, "qlinq::ofType() requires pointer types");
+        using From = std::remove_pointer_t<T>;
+        using To = std::remove_pointer_t<U>;
+        static_assert(std::is_base_of_v<From, To> || std::is_base_of_v<To, From>,
+                      "qlinq::ofType() requires related types");
+        const auto upper = self.hint().upper;
+        return Query<U, CastPlan<U>>(CastPlan<U>{std::forward<Self>(self)}, {upper, false});
+      }
+
+      template <bool Identity = false, typename Self, typename Func>
+      static auto unique(Self&& self, Func&& func) {
+        const auto upper = self.hint().upper;
+        constexpr bool integralValues = Identity && std::is_integral_v<T> && !std::is_same_v<T, bool> &&
+                                        sizeof(T) <= sizeof(quint64);
+        using Next = UniquePlan<Func, integralValues>;
+        return Query<T, Next>(Next{std::forward<Self>(self), detail::Callback<Func>(std::move(func))}, {upper, false});
+      }
+
+      template <bool Descending, typename Self, typename Func>
+      static auto order(Self&& self, Func&& func) {
+        const auto limit = self.hint();
+        using Next = OrderPlan<Descending, Func>;
+        return Query<T, Next>(Next{std::forward<Self>(self), detail::Callback<Func>(std::move(func))}, limit);
+      }
+
+      template <typename Self>
+      static auto reversed(Self&& self) {
+        const auto limit = self.hint();
+        using Next = ReversePlan<std::decay_t<Self>>;
+        return Query<T, Next>(Next{std::forward<Self>(self)}, limit);
+      }
+
+      template <typename Pred>
+      struct FilterPlan {
+          Query upstream;
+          detail::Callback<Pred> callback;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            auto predicate = callback.forTraversal();
+            return upstream.visit([&](auto&& item) {
+              if (predicate(static_cast<const T&>(item))) {
+                return sink(std::forward<decltype(item)>(item));
+              }
+              return true;
+            });
+          }
+
+          std::optional<QList<T>> collect() const {
+            const auto* list = upstream.concrete();
+            if (!list) {
+              return std::nullopt;
+            }
+            auto predicate = callback.forTraversal();
+            return detail::filterList(*list, predicate);
+          }
+      };
+
+      template <typename Func, bool IntegralValues>
+      struct UniquePlan {
+          Query upstream;
+          detail::Callback<Func> callback;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            auto selector = callback.forTraversal();
+            using Key = std::decay_t<Projection<Func>>;
+            detail::SeenKeys<Key> seen;
+            return upstream.visit([&](auto&& item) {
+              if (seen.insert(selector(static_cast<const T&>(item)))) {
+                return sink(std::forward<decltype(item)>(item));
+              }
+              return true;
+            });
+          }
+
+          template <bool Collect = IntegralValues, std::enable_if_t<Collect, int> = 0>
+          std::optional<QList<T>> collect() const {
+            const auto* list = upstream.concrete();
+            if (list && list->size() >= 512) {
+              return detail::distinctIntegralList(*list);
+            }
+            return std::nullopt;
+          }
+      };
+
+      template <typename Func, typename U>
+      struct ProjectPlan {
+          Query upstream;
+          detail::Callback<Func> callback;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            auto selector = callback.forTraversal();
+            return upstream.visit([&](const T& item) { return sink(selector(item)); });
+          }
+
+          std::optional<QList<U>> collect() const {
+            const auto* list = upstream.concrete();
+            if (!list) {
+              return std::nullopt;
+            }
+            auto selector = callback.forTraversal();
+            return detail::projectList<U>(*list, selector);
+          }
+      };
+
+      template <bool Direct, typename Func, typename U>
+      struct ExpandPlan {
+          using Inner = std::decay_t<Projection<Func>>;
+          Query upstream;
+          detail::Callback<Func> callback;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            auto selector = callback.forTraversal();
+            return upstream.visit([&](const T& item) {
+              decltype(auto) inner = selector(item);
+              if constexpr (detail::isQuery<Inner>) {
+                return inner.visit(sink);
+              }
+              else if constexpr (detail::isList<Inner>) {
+                return detail::scan(std::as_const(inner), sink);
+              }
+              else {
+                return detail::scan(inner, sink);
+              }
+            });
+          }
+
+          std::optional<QList<U>> collect() const {
+            if constexpr (detail::isList<Inner>) {
+              QList<U> result;
+              if constexpr (Direct) {
+                if (const auto* groups = upstream.concrete()) {
+                  Size total = 0;
+                  for (const auto& inner : *groups) {
+                    if (inner.size() > (std::numeric_limits<Size>::max)() - total) {
+                      throw std::length_error("qlinq::flatten() result exceeds the QList size limit");
+                    }
+                    total += inner.size();
+                  }
+                  result.reserve(total);
+                }
+              }
+              auto selector = callback.forTraversal();
+              upstream.visit([&](const T& item) {
+                const auto& inner = selector(item);
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        // Qt 5 would otherwise share the first inner list with the result.
-        if (result.isEmpty()) {
-          result.reserve(inner.size());
-        }
+                if (result.isEmpty()) {
+                  result.reserve(inner.size());
+                }
 #endif
-        result.append(inner);
-      }
-
-      template <typename Compare>
-      Query<T> stableOrder(Compare compare) const {
-        QList<T> result = _data;
-        if constexpr (sizeof(T) >= 64 && !std::is_trivially_copyable_v<T> &&
-                      std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_assignable_v<T>) {
-          if (result.size() >= 128 && stableSortByIndex(result, compare)) {
-            return Query<T>(std::move(result));
+                result.append(inner);
+                return true;
+              });
+              return result;
+            }
+            else {
+              return std::nullopt;
+            }
           }
-        }
-        std::stable_sort(result.begin(), result.end(), compare);
-        return Query<T>(std::move(result));
-      }
+      };
 
-      template <typename Compare>
-      static bool stableSortByIndex(QList<T>& values, Compare& compare) {
-        using Index = decltype(values.size());
-        const Index count = values.size();
-        const std::unique_ptr<Index[]> order(new (std::nothrow) Index[count]);
-        if (!order) {
-          return false;
-        }
+      template <typename U>
+      struct CastPlan {
+          Query upstream;
 
-        const auto first = values.begin();
-        auto* const indices = order.get();
-        std::iota(indices, indices + count, Index{0});
-        std::stable_sort(indices, indices + count, [&first, &compare](Index a, Index b) {
-          return compare(first[a], first[b]);
-        });
-
-        // Apply the permutation one cycle at a time.
-        for (Index start = 0; start < count; ++start) {
-          if (indices[start] == start) {
-            continue;
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            return upstream.visit([&](T item) {
+              if (auto match = dynamic_cast<U>(item)) {
+                return sink(match);
+              }
+              return true;
+            });
           }
-          T saved = std::move(first[start]);
-          Index current = start;
-          while (indices[current] != start) {
-            const Index next = indices[current];
-            first[current] = std::move(first[next]);
-            indices[current] = current;
-            current = next;
+
+          std::optional<QList<U>> collect() const {
+            if (const auto* list = upstream.concrete()) {
+              return detail::castList<U>(*list);
+            }
+            return std::nullopt;
           }
-          first[current] = std::move(saved);
-          indices[current] = current;
+      };
+
+      template <bool Take>
+      struct SlicePlan {
+          Query upstream;
+          Size count;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            if constexpr (Take) {
+              if (count == 0) {
+                return true;
+              }
+            }
+            if (const auto* list = upstream.concrete()) {
+              const auto [start, length] = bounds(list->size());
+              if (length != 0) {
+                for (auto current = list->cbegin() + start, last = current + length; current != last; ++current) {
+                  if (!sink(*current)) {
+                    return false;
+                  }
+                }
+              }
+              return true;
+            }
+
+            auto remaining = count;
+            if constexpr (Take) {
+              if constexpr (detail::hasOrderedPrefix<Plan>) {
+                if (upstream._plan) {
+                  return upstream._plan->visitPrefix(count, sink);
+                }
+              }
+              bool stoppedBySink = false;
+              upstream.visit([&](auto&& item) {
+                stoppedBySink = !sink(std::forward<decltype(item)>(item));
+                return !stoppedBySink && --remaining != 0;
+              });
+              return !stoppedBySink;
+            }
+            else {
+              return upstream.visit([&](auto&& item) {
+                if (remaining != 0) {
+                  --remaining;
+                  return true;
+                }
+                return sink(std::forward<decltype(item)>(item));
+              });
+            }
+          }
+
+          std::optional<QList<T>> collect() const {
+            if constexpr (Take) {
+              if (count == 0) {
+                return QList<T>{};
+              }
+            }
+            if (const auto* list = upstream.concrete()) {
+              const auto [start, length] = bounds(list->size());
+              if (length == list->size()) {
+                return *list;
+              }
+              if (length == 0) {
+                return QList<T>{};
+              }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+              return list->sliced(start, length);
+#else
+              return list->mid(start, length);
+#endif
+            }
+            return std::nullopt;
+          }
+
+          std::pair<Size, Size> bounds(Size size) const {
+            const auto clipped = qMin(size, count);
+            if constexpr (Take) {
+              return {0, clipped};
+            }
+            else {
+              return {clipped, size - clipped};
+            }
+          }
+      };
+
+      template <bool Descending, typename Func>
+      struct OrderPlan {
+          using OrderedPrefix = void;
+          Query upstream;
+          detail::Callback<Func> callback;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            const auto values = sorted();
+            return detail::scan(values, sink);
+          }
+
+          std::optional<QList<T>> collect() const { return sorted(); }
+
+          template <typename Sink>
+          bool visitPrefix(Size count, Sink& sink) const {
+            auto selector = callback.forTraversal();
+            return detail::visitOrderedPrefix<Descending>(upstream.toList(), selector, count, sink);
+          }
+
+          QList<T> sorted() const {
+            auto values = upstream.toList();
+            auto selector = callback.forTraversal();
+            detail::stableOrder<Descending>(values, selector);
+            return values;
+          }
+      };
+
+      template <typename Upstream>
+      struct ReversePlan {
+          Upstream upstream;
+
+          template <typename Sink>
+          bool operator()(Sink& sink) const {
+            const auto scanBackwards = [&](const QList<T>& values) {
+              for (auto current = values.crbegin(), last = values.crend(); current != last; ++current) {
+                if (!sink(*current)) {
+                  return false;
+                }
+              }
+              return true;
+            };
+            if (const auto* list = upstream.concrete()) {
+              return scanBackwards(*list);
+            }
+            return scanBackwards(upstream.toList());
+          }
+
+          std::optional<QList<T>> collect() const {
+            auto list = upstream.toList();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            if constexpr (!std::is_trivially_copyable_v<T>) {
+              return QList<T>(list.crbegin(), list.crend());
+            }
+#elif QT_VERSION >= QT_VERSION_CHECK(5, 13, 0)
+            if constexpr (QTypeInfo<T>::isLarge || QTypeInfo<T>::isStatic) {
+              list.detach();
+              for (int first = 0, last = list.size() - 1; first < last; ++first, --last) {
+                list.swapItemsAt(first, last);
+              }
+              return list;
+            }
+#endif
+            std::reverse(list.begin(), list.end());
+            return list;
+          }
+      };
+
+      template <bool Minimum, typename Key>
+      static bool better(const Key& candidate, const Key& best) {
+        if constexpr (Minimum) {
+          return candidate < best;
         }
-        return true;
+        else {
+          return best < candidate;
+        }
       }
 
       template <bool Minimum>
-      T integralExtremum() const {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        if constexpr (sizeof(T) <= sizeof(qint32)) {
-          const auto size = _data.size();
-          if (size >= 32) {
-            const auto* begin = _data.constData();
-            if constexpr (Minimum) {
-              return *std::min_element(begin, begin + size);
+      std::optional<T> smallest() const {
+        if (const auto* list = concrete()) {
+          return detail::listExtremum<Minimum>(*list);
+        }
+        std::optional<T> result;
+        visit([&](auto&& item) {
+          if (!result || better<Minimum>(item, *result)) {
+            result.emplace(std::forward<decltype(item)>(item));
+          }
+          return true;
+        });
+        return result;
+      }
+
+      template <bool Minimum, typename KeySelector>
+      auto extremumKey(KeySelector& selector) const -> std::optional<std::decay_t<Projection<KeySelector>>> {
+        using Key = std::decay_t<Projection<KeySelector>>;
+        using Projected = Projection<KeySelector>;
+        constexpr bool useQStringView = QT_VERSION >= QT_VERSION_CHECK(6, 0, 0) && std::is_same_v<Projected, const QString&>;
+        if constexpr (useQStringView || std::is_same_v<Projected, const std::string&>) {
+          if (const auto* list = concrete()) {
+            auto current = list->cbegin();
+            const auto end = list->cend();
+            if (current == end) {
+              return std::nullopt;
+            }
+            Key best = selector(*current);
+            if constexpr (useQStringView) {
+              // Selectors may return references to mutable scratch. Keep the winning key alive by value.
+              QStringView bestView(best);
+              while (++current != end) {
+                const auto& key = selector(*current);
+                const int comparison = QStringView(key).compare(bestView);
+                if (Minimum ? comparison < 0 : comparison > 0) {
+                  best = key;
+                  bestView = QStringView(best);
+                }
+              }
             }
             else {
-              return *std::max_element(begin, begin + size);
+              while (++current != end) {
+                const auto& key = selector(*current);
+                if (better<Minimum>(key, best)) {
+                  best = key;
+                }
+              }
             }
+            return best;
           }
         }
-#endif
-
-        auto current = _data.cbegin();
-        const auto end = _data.cend();
-        T best = *current;
-        for (++current; current != end; ++current) {
-          if (Minimum ? *current < best : best < *current) {
-            best = *current;
+        std::optional<Key> best;
+        visit([&](const T& item) {
+          decltype(auto) key = selector(item);
+          if (!best || better<Minimum>(static_cast<const Key&>(key), *best)) {
+            best.emplace(std::forward<decltype(key)>(key));
           }
-        }
+          return true;
+        });
         return best;
       }
 
-      static constexpr int distinctHashThreshold = 64;
-
-      template <typename Key>
-      class DistinctKeyRange {
-          using Unsigned = std::make_unsigned_t<Key>;
-
-        public:
-          static constexpr std::size_t slotCount = 8192;
-
-          explicit DistinctKeyRange(Key minimum) : _base(static_cast<Unsigned>(minimum)) {
-            // Round down to leave room for nearby values below the prefix minimum.
-            _base -= _base % (slotCount / 2);
+      template <bool Minimum, typename KeySelector>
+      std::optional<T> extremumItem(KeySelector& selector) const {
+        using Key = std::decay_t<Projection<KeySelector>>;
+        if (const auto* list = concrete()) {
+          if (list->isEmpty()) {
+            return std::nullopt;
           }
-
-          Unsigned slotFor(Key value) const {
-            return static_cast<Unsigned>(static_cast<Unsigned>(value) - _base);
+          auto current = list->cbegin();
+          auto best = current;
+          Key bestKey = selector(*current);
+          for (const auto end = list->cend(); ++current != end;) {
+            decltype(auto) key = selector(*current);
+            if (better<Minimum>(static_cast<const Key&>(key), bestKey)) {
+              best = current;
+              bestKey = std::forward<decltype(key)>(key);
+            }
           }
-
-        private:
-          Unsigned _base;
-      };
-
-      // Keep the bitmap storage off the stack for small and non-integral lists.
-      template <typename Iterator>
-      static Q_NEVER_INLINE Iterator appendDistinctInRange(Iterator current, Iterator end, QList<T>& result,
-                                                          std::set<T>& ordered) {
-        const DistinctKeyRange<T> range(*ordered.cbegin());
-        if (range.slotFor(*ordered.crbegin()) >= range.slotCount) {
-          return current;
+          return *best;
         }
-
-        const auto prefixSize = result.size();
-        std::bitset<range.slotCount> seen;
-        for (const T value : std::as_const(result)) {
-          seen[range.slotFor(value)] = true;
-        }
-        T previous = *(current - 1);
-        for (; current != end; ++current) {
-          const T value = *current;
-          if (value == previous) {
-            continue;
+        std::optional<Key> best;
+        std::optional<T> result;
+        visit([&](auto&& item) {
+          decltype(auto) key = selector(static_cast<const T&>(item));
+          if (!best || better<Minimum>(static_cast<const Key&>(key), *best)) {
+            best.emplace(std::forward<decltype(key)>(key));
+            result.emplace(std::forward<decltype(item)>(item));
           }
-          const auto slot = range.slotFor(value);
-          if (slot >= range.slotCount) {
-            break;
-          }
-          if (!seen[slot]) {
-            seen[slot] = true;
-            result.append(value);
-          }
-          previous = value;
-        }
-        if (current != end && result.size() < distinctHashThreshold && result.size() != prefixSize) {
-          // Resume the ordered path with any values added by the bitmap.
-          ordered.insert(result.cbegin() + prefixSize, result.cend());
-        }
-        return current;
+          return true;
+        });
+        return result;
       }
 
-      template <typename Key, typename Iterator, typename KeySelector>
-      static Q_NEVER_INLINE void appendDistinctByFromPrefix(Iterator current, Iterator end, QList<T>& result,
-                                                            const std::set<Key>& ordered, KeySelector& keySelector,
-                                                            Key previous) {
-        const DistinctKeyRange<Key> range(*ordered.cbegin());
-        if (range.slotFor(*ordered.crbegin()) >= range.slotCount) {
-          std::unordered_set<Key> hashed(ordered.cbegin(), ordered.cend());
-          for (; current != end; ++current) {
-            const auto& item = *current;
-            const Key key = keySelector(item);
-            if (key != previous && hashed.insert(key).second) {
-              result.append(item);
-            }
-            previous = key;
-          }
-          return;
-        }
-
-        std::bitset<range.slotCount> seen;
-        for (const Key key : ordered) {
-          seen[range.slotFor(key)] = true;
-        }
-        // Keep outlying keys separately so every selector runs once, even when its key is outside the bitmap.
-        std::optional<std::unordered_set<Key>> outliers;
-        for (; current != end; ++current) {
-          const auto& item = *current;
-          const Key key = keySelector(item);
-          if (key == previous) {
-            continue;
-          }
-          previous = key;
-          const auto slot = range.slotFor(key);
-          if (slot < range.slotCount) {
-            if (seen[slot]) {
-              continue;
-            }
-            seen[slot] = true;
-          }
-          else {
-            if (!outliers) {
-              outliers.emplace();
-            }
-            if (!outliers->insert(key).second) {
-              continue;
-            }
-          }
-          result.append(item);
-        }
-      }
-
-      // Only key equivalence matters here. Compare the UUID fields directly.
-      struct UuidKeyLess {
-        bool operator()(const QUuid& lhs, const QUuid& rhs) const noexcept {
-          if (lhs.data1 != rhs.data1) {
-            return lhs.data1 < rhs.data1;
-          }
-          if (lhs.data2 != rhs.data2) {
-            return lhs.data2 < rhs.data2;
-          }
-          if (lhs.data3 != rhs.data3) {
-            return lhs.data3 < rhs.data3;
-          }
-          return qFromBigEndian<quint64>(lhs.data4) < qFromBigEndian<quint64>(rhs.data4);
-        }
-      };
-
-      QList<T> _data;
+      mutable PlanStorage _plan;
+      detail::SizeHint _hint;
+      mutable std::optional<QList<T>> _cache;
   };
 
-  // Helper free function so you can write qlinq::from(list).
   template <typename T>
-  Query<T> from(const QList<T>& list) {
-    return Query<T>::from(list);
-  }
+  Query<T> from(const QList<T>& list) { return Query<T>::from(list); }
 
   template <typename T>
-  Query<T> from(QList<T>&& list) {
-    return Query<T>::from(std::move(list));
-  }
-
-} // namespace qlinq
+  Query<T> from(QList<T>&& list) { return Query<T>::from(std::move(list)); }
+}
